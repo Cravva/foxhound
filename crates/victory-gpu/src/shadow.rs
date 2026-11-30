@@ -32,12 +32,18 @@ struct Copied {
     ranged: [(usize, usize, u64); 2],
 }
 
+#[derive(Default)]
+struct Landings {
+    bits: Vec<u64>,
+    marked_pages: usize,
+}
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
     /// each, that what shaders wrote was put into since a refresh last looked
     /// at them ([`Shadow::take_landed`]); empty until then.
-    landings: Mutex<Vec<u64>>,
+    landings: Mutex<Landings>,
     /// Whether any is.
     landing: std::sync::atomic::AtomicBool,
     /// The bytes of `buffer`, once asked.
@@ -3458,6 +3464,21 @@ fn by_parts(runs: Vec<(usize, usize, bool)>, pages: &[(usize, u64)], parts: &[u1
 mod landing_tests {
     use super::{KERNEL_PAGE, Shadow};
 
+    #[test]
+    fn overlapping_views_reuse_only_fully_covered_page_fragments() {
+        use super::PAGE;
+        if !crate::watch::light() {
+            return;
+        }
+        let start = 8 * PAGE;
+        let copy = Shadow::unbacked(start as u64, std::ptr::null_mut(), (2 * PAGE) as u64, false);
+        let plan = |lo, hi, now| copy.plan_stale(start + lo, start + hi, now, &[]);
+        assert_eq!(plan(100, PAGE + 100, 1), [(start + 100, start + PAGE + 100, false)]);
+        assert_eq!(plan(200, 2 * PAGE, 2), [(start + PAGE, start + 2 * PAGE, false)]);
+        // The prefix before the first view has never been uploaded.
+        assert_eq!(plan(0, 2 * PAGE, 3), [(start, start + PAGE, false)]);
+    }
+
     /// A page that only a landing wrote is not sent up again; one the title
     /// wrote too is, and so is every page no landing was noted in.
     #[test]
@@ -3474,11 +3495,13 @@ mod landing_tests {
         };
         let page = |from: usize, to: usize| (title + from * KERNEL_PAGE, title + to * KERNEL_PAGE);
         copy.note_landing(KERNEL_PAGE, 4 * KERNEL_PAGE);
+        copy.note_landing(KERNEL_PAGE, 2 * KERNEL_PAGE);
         // Page 2: the title's too.
         write(2);
         let (from, to) = page(0, 6);
         copy.take_landed(from, to);
         let mut dirty = copy.take_dirty();
+        assert!(!copy.landing.load(std::sync::atomic::Ordering::Acquire));
         dirty.sort_unstable();
         let part = |a: usize, b: usize| (a * KERNEL_PAGE, b * KERNEL_PAGE);
         assert_eq!(super::joined(dirty), [part(0, 1), part(2, 3), part(4, 6)]);
@@ -3491,7 +3514,9 @@ mod landing_tests {
         copy.note_landing(3 * KERNEL_PAGE, 3 * KERNEL_PAGE + 1);
         let (from, to) = page(3, 4);
         copy.take_landed(from, from + 100);
+        assert!(copy.landing.load(std::sync::atomic::Ordering::Acquire));
         copy.take_landed(from, to);
+        assert!(!copy.landing.load(std::sync::atomic::Ordering::Acquire));
         assert_eq!(copy.take_dirty(), []);
         drop(room);
     }
@@ -4815,7 +4840,7 @@ impl Shadow {
         // of the heap's buffer views alone two ends for each of 4,400
         // copies, every frame. A range that was taken whole, and not written
         // since, is as it was.
-        let ranged = if crate::watch::light() { Self::ranged_in(&copied.ranged, from, to) } else { 0 };
+        let light = crate::watch::light();
         let (mut runs, mut run) = (Vec::new(), None::<(usize, bool)>);
         // Pages taken before and written since: in the order of their runs.
         let mut again_at: Vec<(usize, u64)> = Vec::new();
@@ -4828,6 +4853,11 @@ impl Shadow {
                 }
                 _ => 0,
             };
+            // A previous view may cover this edge of the request even when
+            // it does not cover the other edge. Full pages have their own stamp.
+            let lo = (page * PAGE).max(from);
+            let hi = ((page + 1) * PAGE).min(to);
+            let ranged = if light && hi - lo < PAGE { Self::ranged_in(&copied.ranged, lo, hi) } else { 0 };
             let at = &mut copied.pages[page - base];
             let taken = (*at).max(ranged);
             if taken == 0 || write > taken {
@@ -4913,15 +4943,19 @@ impl Shadow {
     fn note_landing(&self, from: usize, to: usize) {
         let first = self.start as usize / KERNEL_PAGE;
         let pages = (self.start as usize + from) / KERNEL_PAGE - first..(self.start as usize + to).div_ceil(KERNEL_PAGE) - first;
-        let mut bits = self.landings.lock().unwrap_or_else(|e| e.into_inner());
-        if bits.is_empty() {
+        let mut marks = self.landings.lock().unwrap_or_else(|e| e.into_inner());
+        if marks.bits.is_empty() {
             let all = (self.start + self.len).div_ceil(KERNEL_PAGE as u64) as usize - first;
-            bits.resize(all.div_ceil(64), 0);
+            marks.bits.resize(all.div_ceil(64), 0);
         }
         for page in pages {
-            bits[page / 64] |= 1 << (page % 64);
+            let mask = 1 << (page % 64);
+            if marks.bits[page / 64] & mask == 0 {
+                marks.bits[page / 64] |= mask;
+                marks.marked_pages += 1;
+            }
         }
-        self.landing.store(true, Ordering::Release);
+        self.landing.store(marks.marked_pages != 0, Ordering::Release);
     }
 
     /// [`Shadow::take`] of `[from, to)`, which the copy held before and which
@@ -4937,21 +4971,27 @@ impl Shadow {
         // Runs of pages noted, and not noted (any more).
         let mut runs: Vec<(usize, usize, bool)> = Vec::new();
         {
-            let mut bits = self.landings.lock().unwrap_or_else(|e| e.into_inner());
+            let mut marks = self.landings.lock().unwrap_or_else(|e| e.into_inner());
             let mut at = from;
             while at < to {
                 let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
                 let page = at / KERNEL_PAGE - first;
-                let noted = bits.get(page / 64).is_some_and(|word| word >> (page % 64) & 1 != 0);
+                let noted = marks.bits.get(page / 64).is_some_and(|word| word >> (page % 64) & 1 != 0);
                 // (A page looked at in part is looked at again.)
-                if noted && next - at == KERNEL_PAGE {
-                    bits[page / 64] &= !(1 << (page % 64));
+                if noted && at == (at / KERNEL_PAGE * KERNEL_PAGE).max(start)
+                    && next == ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(start + self.len as usize)
+                {
+                    marks.bits[page / 64] &= !(1 << (page % 64));
+                    marks.marked_pages -= 1;
                 }
                 match runs.last_mut() {
                     Some(last) if last.2 == noted && next - last.0 <= PAGE => last.1 = next,
                     _ => runs.push((at, next, noted)),
                 }
                 at = next;
+            }
+            if marks.marked_pages == 0 {
+                self.landing.store(false, Ordering::Release);
             }
         }
         TITLE.with_borrow_mut(|title| {
