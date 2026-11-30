@@ -72,7 +72,7 @@ pub(crate) struct Shadow {
     /// shaders write (`pending`), each at its offset in the copy: what the
     /// GPU wrote differs. Room for the whole copy; only those ranges' bytes
     /// are set (and read).
-    before: Mutex<Option<Vec<u8>>>,
+    before: Mutex<Option<Snapshot>>,
     /// Held shared while pieces of the copy are landed (`crate::land`), each
     /// its own bytes of it on several threads, and alone while title bytes
     /// go in under shader writes ([`Shadow::merge_under_writes`]), which
@@ -1650,28 +1650,83 @@ mod relay_tests {
     }
 }
 
+/// Snapshots are addressed by offset and never grow after checkout. Large
+/// ones own Windows pages so retiring one returns its commit immediately.
+enum Snapshot {
+    Heap(Vec<u8>),
+    Pages { base: std::ptr::NonNull<u8>, size: usize },
+}
+
+// SAFETY: moving the unique owner leaves its allocation at the same address.
+unsafe impl Send for Snapshot {}
+
+impl Snapshot {
+    fn new(size: usize) -> Self {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        if size >= 4 << 20 {
+            // SAFETY: requests a new, private allocation from Windows.
+            let ptr = unsafe { VirtualAlloc(std::ptr::null(), size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+            if let Some(base) = std::ptr::NonNull::new(ptr.cast()) {
+                return Self::Pages { base, size };
+            }
+        }
+        Self::Heap(Vec::with_capacity(size))
+    }
+
+    fn capacity(&self) -> usize {
+        match self {
+            Self::Heap(v) => v.capacity(),
+            Self::Pages { size, .. } => *size,
+        }
+    }
+
+    fn as_ptr(&self) -> *const u8 {
+        match self {
+            Self::Heap(v) => v.as_ptr(),
+            Self::Pages { base, .. } => base.as_ptr(),
+        }
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        match self {
+            Self::Heap(v) => v.as_mut_ptr(),
+            Self::Pages { base, .. } => base.as_ptr(),
+        }
+    }
+}
+
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+        if let Self::Pages { base, .. } = self {
+            // SAFETY: this owner releases its entire VirtualAlloc reservation once.
+            unsafe { VirtualFree(base.as_ptr().cast(), 0, MEM_RELEASE) };
+        }
+    }
+}
+
 /// Snapshot memory kept for reuse (already touched, so no page faults).
-static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+struct SpareSnapshot {
+    bytes: Snapshot,
+    returned: u64,
+}
+
+// Largest capacity first. Checkout and return preserve this order.
+static POOL: Mutex<Vec<SpareSnapshot>> = Mutex::new(Vec::new());
 
 /// An empty buffer with room for `n` bytes, from the pool if it has one
 /// of about that size: a small copy's snapshot took the 174 MB buffer kept
 /// for the big heap's, which then got another, until eight of them were
 /// reserved (1.4 GB in run 24).
-fn pooled(n: usize) -> Vec<u8> {
+fn pooled(n: usize) -> Snapshot {
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     let most = n.saturating_mul(4).max(1 << 20);
-    let fit = pool
-        .iter()
-        .enumerate()
-        .filter(|(_, v)| v.capacity() >= n && v.capacity() <= most)
-        .min_by_key(|(_, v)| v.capacity())
-        .map(|(i, _)| i);
-    let mut v = match fit {
-        Some(i) => pool.swap_remove(i),
-        None => Vec::with_capacity(n),
-    };
-    v.clear();
-    v
+    let end = pool.partition_point(|v| v.bytes.capacity() >= n);
+    if end > 0 && pool[end - 1].bytes.capacity() <= most {
+        return pool.remove(end - 1).bytes;
+    }
+    drop(pool);
+    Snapshot::new(n)
 }
 
 /// How many snapshot buffers are kept (`VICTORY_SNAPSHOT_POOL`; `8`: as
@@ -1691,14 +1746,14 @@ fn snapshots_kept() -> usize {
 /// Returns a snapshot buffer to the pool: at most [`snapshots_kept`] kept,
 /// the largest, and of those the largest one and the next ones up to `KEPT`
 /// bytes in all.
-fn give_back(v: Vec<u8>) {
+fn give_back(v: Snapshot) {
     const KEPT: usize = 512 << 20;
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    pool.push(v);
-    pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
+    let index = pool.partition_point(|s| s.bytes.capacity() >= v.capacity());
+    pool.insert(index, SpareSnapshot { bytes: v, returned: crate::host::coarse_ms() });
     let (mut kept, mut total) = (0, 0usize);
     for v in pool.iter().take(snapshots_kept()) {
-        total = total.saturating_add(v.capacity());
+        total = total.saturating_add(v.bytes.capacity());
         if kept > 0 && total > KEPT {
             break;
         }
@@ -1708,6 +1763,53 @@ fn give_back(v: Vec<u8>) {
     let gone = pool.split_off(kept);
     drop(pool);
     drop(gone);
+}
+
+/// Streaming peaks can leave hundreds of MiB unused for the rest of play.
+/// Busy buffers have already left this pool. Only expire idle storage.
+fn expired_snapshots(pool: &mut Vec<SpareSnapshot>, now: u64, pressure: bool) -> Vec<SpareSnapshot> {
+    let grace = if pressure { 5_000 } else { 30_000 };
+    pool.extract_if(.., |s| now.saturating_sub(s.returned) >= grace).collect()
+}
+
+#[cfg(test)]
+mod snapshot_pool_tests {
+    use super::*;
+
+    #[test]
+    fn snapshots_expire_individually_and_sooner_under_pressure() {
+        let mut pool: Vec<_> = [1, 29_000, 29_950].map(|returned| SpareSnapshot { bytes: Snapshot::new(32), returned }).into();
+        assert_eq!(expired_snapshots(&mut pool, 30_001, false).len(), 1);
+        assert!(expired_snapshots(&mut pool, 33_999, true).is_empty());
+        assert_eq!(expired_snapshots(&mut pool, 34_000, true).len(), 1);
+        assert_eq!(pool[0].returned, 29_950);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    #[ignore = "allocates and touches 256 MiB of snapshots; run in isolation"]
+    fn measure_idle_snapshot_memory() {
+        let sample = |phase| {
+            let (resident, committed) = crate::copystat::process_memory();
+            println!("{phase}: private commit {} MiB, working set {} MiB", committed >> 20, resident >> 20);
+        };
+        sample("before burst");
+        let mut buffers: Vec<_> = (0..4).map(|_| pooled(64 << 20)).collect();
+        for buffer in &mut buffers {
+            // SAFETY: each checked-out buffer has at least this much writable storage.
+            unsafe { buffer.as_mut_ptr().write_bytes(0x5a, 64 << 20) };
+        }
+        for buffer in buffers {
+            give_back(buffer);
+        }
+        sample("retained after burst");
+        let expired = expired_snapshots(&mut POOL.lock().unwrap(), crate::host::coarse_ms() + 30_000, false);
+        assert_eq!(expired.iter().map(|s| s.bytes.capacity()).sum::<usize>(), 256 << 20);
+        drop(expired);
+        sample("after idle sweep");
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        sample("two seconds after release");
+    }
 }
 
 const NOT_WATCHED: u8 = 2;
@@ -3642,7 +3744,13 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
-    trim_exact_pool(crate::residency::pressured());
+    let pressure = crate::residency::pressured();
+    let expired = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        expired_snapshots(&mut pool, crate::host::coarse_ms(), pressure)
+    };
+    drop(expired);
+    trim_exact_pool(pressure);
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -3695,7 +3803,7 @@ pub(crate) fn memory() -> [u64; 6] {
     };
     let (kept, kept_bytes) = {
         let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        (pool.len() as u64, pool.iter().map(|v| v.capacity() as u64).sum::<u64>())
+        (pool.len() as u64, pool.iter().map(|v| v.bytes.capacity() as u64).sum::<u64>())
     };
     [
         LIVE[0].load(Ordering::Relaxed),
@@ -5580,7 +5688,7 @@ impl Shadow {
         crate::land::spent(crate::land::stat::LOCK, waiting);
         // The snapshot's memory stays where it is until the range is done
         // with (`copy_back_done`), which comes after this.
-        let Some(held) = self.before.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(Vec::as_mut_ptr) else {
+        let Some(held) = self.before.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(Snapshot::as_mut_ptr) else {
             return 0;
         };
         // SAFETY: inside the copy's mapping (checked above), which only the
